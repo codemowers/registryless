@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/codemowers/registryless/internal/distribution"
 	"github.com/codemowers/registryless/internal/metrics"
 	"github.com/codemowers/registryless/internal/network"
 	"github.com/codemowers/registryless/internal/registry"
@@ -72,6 +73,9 @@ func testHTTP(t *testing.T, s *store.Store, p registry.Publisher, ip string) *ht
 	ts.Listener = l
 	h.Address = l.Addr().String()
 	ts.Start()
+	h.Dependencies = &distribution.Barrier{Keys: testKeys{}, Platform: s.Platform, Discover: func(context.Context) ([]distribution.Peer, error) {
+		return []distribution.Peer{{Name: "self", Address: strings.TrimPrefix(ts.URL, "http://")}}, nil
+	}}
 	t.Cleanup(ts.Close)
 	return ts
 }

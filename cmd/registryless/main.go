@@ -174,6 +174,7 @@ func run() error {
 	}
 	barrier := &distribution.Barrier{Core: kube, Keys: keys, Namespace: namespace, Selector: env("AGENT_SELECTOR", "app.kubernetes.io/name=registryless"), Platform: platform, Port: int(httpPort), Timeout: syncTimeout}
 	handler := &registry.Server{Store: s, Keys: keys, Publisher: agent, Authenticator: credentials, Barrier: barrier, PushSync: pushSync, Address: address, MaxBlob: maxBlob, Log: log, Proxy: proxy, Slots: make(chan struct{}, 128)}
+	handler.Dependencies = barrier
 	handler.Authless = authMode == "none"
 	routes := http.NewServeMux()
 	routes.Handle("/v2/", handler)

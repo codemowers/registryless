@@ -25,8 +25,8 @@ import (
 )
 
 type publication struct {
-	repo, ref, lease string
-	desc             ocispec.Descriptor
+	repo, ref, lease, key string
+	desc                  ocispec.Descriptor
 }
 type packet struct {
 	kind   byte
@@ -53,6 +53,8 @@ type Agent struct {
 	sendConn       *net.UDPConn
 	group          *net.UDPAddr
 	queue          chan publication
+	pubMu          sync.Mutex
+	publishing     map[string]bool
 	mu             sync.Mutex
 	active         map[ID]*transfer
 	seen           map[ID]time.Time
@@ -90,6 +92,7 @@ func (a *Agent) Open(ctx context.Context, iface *net.Interface, group net.IP, po
 	}
 	a.ctx, a.cancel = context.WithCancel(ctx)
 	a.queue = make(chan publication, 64)
+	a.publishing = make(map[string]bool)
 	a.active = make(map[ID]*transfer)
 	a.seen = make(map[ID]time.Time)
 	a.client = &http.Client{Timeout: a.Timeout, Transport: &http.Transport{Proxy: nil, MaxConnsPerHost: 8, ResponseHeaderTimeout: 10 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -145,6 +148,25 @@ func (a *Agent) Run() error {
 }
 
 func (a *Agent) Publish(repo, ref string, desc ocispec.Descriptor) error {
+	key := repo + "\x00" + ref + "\x00" + desc.Digest.String()
+	a.pubMu.Lock()
+	if a.publishing[key] {
+		a.pubMu.Unlock()
+		return nil
+	}
+	if a.publishing == nil {
+		a.publishing = map[string]bool{}
+	}
+	a.publishing[key] = true
+	a.pubMu.Unlock()
+	queued := false
+	defer func() {
+		if !queued {
+			a.pubMu.Lock()
+			delete(a.publishing, key)
+			a.pubMu.Unlock()
+		}
+	}()
 	id := "registryless-send-" + NewID().String()
 	ctx, err := a.Store.NewLease(a.ctx, id)
 	if err != nil {
@@ -154,7 +176,8 @@ func (a *Agent) Publish(repo, ref string, desc ocispec.Descriptor) error {
 		return err
 	}
 	select {
-	case a.queue <- publication{repo, ref, id, desc}:
+	case a.queue <- publication{repo: repo, ref: ref, lease: id, key: key, desc: desc}:
+		queued = true
 		return nil
 	default:
 		if err := a.Store.DropLease(ctx, id); err != nil {
@@ -175,6 +198,9 @@ func (a *Agent) sendLoop() {
 				a.Log.Warn("multicast send failed", "repository", p.repo, "error", err)
 			}
 			cancel()
+			a.pubMu.Lock()
+			delete(a.publishing, p.key)
+			a.pubMu.Unlock()
 			if err := a.Store.DropLease(a.ctx, p.lease); err != nil && a.ctx.Err() == nil {
 				a.Log.Error("release send lease", "error", err)
 			}

@@ -40,7 +40,13 @@ type PushBarrier interface {
 	Wait(context.Context, string, string, ocispec.Descriptor) error
 }
 
+type DependencyCoordinator interface {
+	Ensure(context.Context, string, []ocispec.Descriptor, func(ocispec.Descriptor) (bool, error)) error
+}
+
 type Server struct {
+	Dependencies DependencyCoordinator
+
 	Store         *store.Store
 	Keys          auth.Keys
 	Publisher     Publisher
@@ -133,6 +139,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
+	if r.URL.Path == "/internal/dependencies" || r.URL.Path == "/internal/rebroadcast" {
+		s.dependencyRequest(w, r)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/internal/blobs/") {
 		s.internalBlob(w, r)
 		return
@@ -519,32 +529,46 @@ func (s *Server) awaitChildren(ctx context.Context, repo string, data []byte) er
 		return fmt.Errorf("invalid image manifest")
 	}
 	children := append([]ocispec.Descriptor{manifest.Config}, manifest.Layers...)
-	for _, d := range children {
-		if d.Digest.Validate() != nil || d.Digest.Algorithm() != digest.SHA256 || d.Size < 0 || d.Size > s.MaxBlob {
-			return fmt.Errorf("invalid child descriptor")
-		}
+	if err := ValidateDependencies(children, s.MaxBlob); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 9*time.Minute)
 	defer cancel()
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	for _, d := range children {
-		for {
-			info, err := s.Store.Info(ctx, repo, d.Digest)
-			if err == nil {
-				if info.Size != d.Size {
-					return fmt.Errorf("child size mismatch")
+	if s.Dependencies == nil {
+		return fmt.Errorf("dependency coordination is not configured")
+	}
+	protected := map[digest.Digest]bool{}
+	available := func(d ocispec.Descriptor) (bool, error) {
+		info, err := s.Store.Info(ctx, repo, d.Digest)
+		if errdefs.IsNotFound(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if info.Size != d.Size {
+			return false, fmt.Errorf("dependency %s size mismatch", d.Digest)
+		}
+		if !protected[d.Digest] {
+			if leaseID, ok := leases.FromContext(ctx); ok {
+				if err := s.Store.Client.LeasesService().AddResource(ctx, leases.Lease{ID: leaseID}, leases.Resource{Type: "content", ID: d.Digest.String()}); err != nil {
+					return false, err
 				}
-				break
 			}
-			if !errdefs.IsNotFound(err) {
-				return err
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-ticker.C:
-			}
+			protected[d.Digest] = true
+		}
+		return true, nil
+	}
+	if err := s.Dependencies.Ensure(ctx, repo, children, available); err != nil {
+		return err
+	}
+	for _, d := range children {
+		ok, err := available(d)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("dependency %s unavailable after coordination", d.Digest)
 		}
 	}
 	return nil

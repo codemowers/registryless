@@ -57,3 +57,18 @@ examples; do not stage infrastructure topology.
 `go test ./...`, `go vet ./...`, `go build ./cmd/registryless`.
 Integration tests use REGISTRYLESS_TEST_CONTAINERD to target an isolated daemon,
 never the host's production containerd. No automatic cluster deployment.
+
+## Dependency recovery
+
+Before publishing a manifest, announce its validated descriptor set to current
+matching-platform Kubernetes peers through signed `/internal/dependencies`
+requests. Choose one offering peer per missing blob and request its rebroadcast
+through signed `/internal/rebroadcast`. Existing multicast and authenticated HTTP
+range repair deliver and digest-verify content. Keep namespace/repository labels
+as the access boundary; never expose unlabeled containerd content. Announcements
+contain at most 1024 descriptors and no blob bodies. Signatures bind the complete
+request body, operation, repository and expiration. Source selection refreshes
+membership while waiting; removed nodes are not recovery targets. Queued/in-flight
+publications are deduplicated by repository, reference and digest. Hold local
+manifest dependencies under its staging lease until publication establishes GC
+links. Failures name missing digests and the last recovery error.

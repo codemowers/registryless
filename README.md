@@ -249,3 +249,20 @@ They cover push/pull authorization, cross-node upload forwarding, actual
 multicast, dropped/reordered/duplicated chunks, HTTP repair, and loss metrics.
 They disable unpacking so they can run without mount privileges. Never point
 them at a production daemon. `REGISTRYLESS_TEST_INTERFACE` overrides the test NIC.
+
+## Recovering incomplete replicas
+
+Every manifest push announces its config and layer descriptors to the current
+matching-platform Registryless peers. Each peer offers the repository blobs it
+can serve. The coordinator requests one source per missing blob to rebroadcast
+it, using the existing multicast transfer and authenticated HTTP repair paths.
+Receivers skip content already present and verify received bytes against the
+expected digest. Concurrent requests share queued or running broadcasts.
+
+The manifest receiver waits until its dependencies are available locally and
+protects them with the manifest's lease before publishing. The optional final
+push barrier still waits for image readiness on the selected peers. This heals
+replicas missing older layers even when the pushing client skips those uploads.
+Dependency requests refresh Kubernetes membership, remain namespace-scoped, are
+signed separately for each internal operation, expire, and are bounded to 1024
+descriptors. They never authorize access to unlabeled containerd content.
