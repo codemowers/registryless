@@ -1,6 +1,14 @@
 package main
 
-import "testing"
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"errors"
+	"math/big"
+	"testing"
+)
 
 func TestByteQuantity(t *testing.T) {
 	for _, tc := range []struct {
@@ -24,5 +32,31 @@ func TestByteQuantity(t *testing.T) {
 				t.Fatal("accepted invalid rate")
 			}
 		})
+	}
+}
+
+func TestRequireTrustRoots(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true}, &x509.Certificate{SerialNumber: big.NewInt(1)}, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	populated := x509.NewCertPool()
+	populated.AddCert(cert)
+	if err := requireTrustRoots(populated, nil); err != nil {
+		t.Fatalf("populated pool: %v", err)
+	}
+	if err := requireTrustRoots(x509.NewCertPool(), nil); err == nil {
+		t.Fatal("empty pool accepted")
+	}
+	if err := requireTrustRoots(nil, errors.New("unreadable")); err == nil {
+		t.Fatal("load error accepted")
 	}
 }

@@ -23,6 +23,7 @@ in ../kube; ordinary Pods in that namespace remain restricted.
   OIDC must be disabled in this mode. Internal transfer signatures stay enabled.
   Platform-managed private Ingress TLS is supported independently of auth mode.
   CA trust belongs to platform admission; do not bake a CA bundle into the image.
+  Startup fails without CA certificates.
 - Helm supplies REGISTRY_NAMESPACE from .Release.Namespace for auth storage and
   peer discovery. Do not infer the workload's target namespace from the daemon.
 - Ingress can select any agent. Upload IDs include the owning host address;

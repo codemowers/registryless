@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"fmt"
 	"log/slog"
 	"net"
@@ -61,6 +62,9 @@ func run() error {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+	if err := requireTrustRoots(x509.SystemCertPool()); err != nil {
+		return err
+	}
 	iface, ip, err := network.Discover(env("MULTICAST_INTERFACE", ""), env("ADVERTISE_IP", ""))
 	if err != nil {
 		return err
@@ -252,6 +256,18 @@ func run() error {
 		return nil
 	}
 	return result
+}
+
+// requireTrustRoots fails startup without CA certificates: the image ships
+// none, and platform admission is expected to mount them.
+func requireTrustRoots(pool *x509.CertPool, err error) error {
+	if err != nil {
+		return fmt.Errorf("load CA certificates: %w", err)
+	}
+	if pool == nil || pool.Equal(x509.NewCertPool()) {
+		return fmt.Errorf("no CA certificates found; the image includes none, so mount a bundle (platform admission normally does) or set SSL_CERT_FILE or SSL_CERT_DIR")
+	}
+	return nil
 }
 
 func main() {

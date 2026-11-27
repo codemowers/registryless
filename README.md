@@ -139,7 +139,8 @@ install the chart when `REGISTRYLESS_HOST`, the publishing repository, kube
 context, and existing target namespace are supplied by your environment.
 Bootstrap Registryless using an already available registry.
 
-The image includes no CA bundle. Platform admission supplies workload trust.
+The image includes no CA bundle. Platform admission supplies workload trust;
+startup fails when Go finds no CA certificates.
 The root URL serves a homepage even when OIDC is disabled. HTTP-to-HTTPS
 redirects belong to the ingress platform.
 Environment-specific overrides belong in gitignored `chart/values.*.yaml` files.
