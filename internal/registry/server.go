@@ -170,7 +170,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !ValidRepo(repo) {
-		fail(w, 400, "NAME_INVALID", "repository must be namespace/image")
+		fail(w, 400, "NAME_INVALID", "repository must be namespace/image; push to <registry>/<namespace>/<image>, or set Skaffold --default-repo=<registry>/<namespace>")
 		return
 	}
 	write := r.Method != http.MethodGet && r.Method != http.MethodHead

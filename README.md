@@ -282,3 +282,30 @@ replicas missing older layers even when the pushing client skips those uploads.
 Dependency requests refresh Kubernetes membership, remain namespace-scoped, are
 signed separately for each internal operation, expire, and are bounded to 1024
 descriptors. They never authorize access to unlabeled containerd content.
+
+## Repository name errors
+
+Image names must include the target Kubernetes namespace:
+`registry.example.com/myproject/app:tag`. With Skaffold, include that namespace
+in `--default-repo`, not just the registry hostname:
+
+```sh
+skaffold run --default-repo=registry.example.com/myproject
+```
+
+A name such as `registry.example.com/app:tag` is rejected with HTTP 400 and an
+OCI `NAME_INVALID` JSON error explaining the required path and Skaffold option.
+Docker/containerd first checks blob existence with `HEAD`; a
+[HEAD response cannot contain a body](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.2),
+so Docker may display only `unexpected status from HEAD request ... 400 Bad Request`.
+Adding a response body cannot make that diagnostic visible to this client.
+
+To read the registry's error details, repeat the failing URL with `GET` rather
+than `HEAD`, for example:
+
+```sh
+curl -sS 'https://registry.example.com/v2/app/blobs/sha256:0000000000000000000000000000000000000000000000000000000000000000'
+```
+
+Invalid names remain HTTP 400 for both methods. They are not disguised as a
+missing blob or an authentication failure to influence client retry behavior.
