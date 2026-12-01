@@ -26,6 +26,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"k8s.io/apimachinery/pkg/api/resource"
+	authnclient "k8s.io/client-go/kubernetes/typed/authentication/v1"
 	authzclient "k8s.io/client-go/kubernetes/typed/authorization/v1"
 	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
@@ -95,10 +96,12 @@ func run() error {
 	if host == "" {
 		return fmt.Errorf("REGISTRY_HOST is required (hostname[:port], without scheme)")
 	}
+	hostname := host
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		if h == "" {
 			return fmt.Errorf("invalid REGISTRY_HOST")
 		}
+		hostname = h
 	} else if net.ParseIP(host) == nil {
 		for _, r := range host {
 			if r == '/' || r == ' ' || r == '\n' {
@@ -154,6 +157,12 @@ func run() error {
 		return err
 	}
 	credentials := identity.NewAuthorizer(vault, kube, authz, legacy)
+	authn, err := authnclient.NewForConfig(cfg)
+	if err != nil {
+		return err
+	}
+	// ServiceAccount tokens must be issued for the registry hostname.
+	credentials.Tokens, credentials.Audience = authn, hostname
 	unpack, err := strconv.ParseBool(env("UNPACK_IMAGES", "true"))
 	if err != nil {
 		return err

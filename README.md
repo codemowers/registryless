@@ -64,6 +64,21 @@ permits reads. OIDC username/group mapping must match your API server; the defau
 username is `<issuer>#<sub>`, with unprefixed groups. Group claims remain those
 from the login used to reset the credential until its next reset or expiry.
 
+## Kubernetes ServiceAccount tokens
+
+A ServiceAccount token issued for the registry hostname as its audience works as
+a Docker password with any username. Registryless validates it with a TokenReview
+and then applies the same namespace RBAC as personal credentials, with the
+ServiceAccount's groups and Pod-bound extras. Build robots therefore push only to
+namespaces where their ServiceAccount may create Deployments, without shared
+push Secrets:
+
+```sh
+kubectl -n myproject create token builder --audience registry.example.com --duration 1h
+```
+
+Successful reviews are cached for 30 seconds.
+
 ## Namespace robot credentials
 
 The first repository path component is its target Kubernetes namespace:
