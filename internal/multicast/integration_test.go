@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/codemowers/registryless/internal/distribution"
+	"github.com/codemowers/registryless/internal/identity"
 	"github.com/codemowers/registryless/internal/metrics"
 	"github.com/codemowers/registryless/internal/network"
 	"github.com/codemowers/registryless/internal/registry"
@@ -64,7 +65,7 @@ func testStore(t *testing.T) *store.Store {
 }
 func testHTTP(t *testing.T, s *store.Store, p registry.Publisher, ip string) *httptest.Server {
 	t.Helper()
-	h := &registry.Server{Store: s, Keys: testKeys{}, Publisher: p, MaxBlob: 4 << 20, Log: slog.Default(), Proxy: &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	h := &registry.Server{Store: s, Keys: testKeys{}, Authenticator: identity.NewAuthorizer(nil, nil, nil, testKeys{}), Publisher: p, MaxBlob: 4 << 20, Log: slog.Default(), Proxy: &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	ts := httptest.NewUnstartedServer(h)
 	l, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
 	if err != nil {

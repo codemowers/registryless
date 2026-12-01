@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"time"
 
 	"github.com/codemowers/registryless/internal/auth"
 	"github.com/containerd/errdefs"
@@ -28,8 +27,11 @@ type DependencyStatus struct {
 	Available []digest.Digest `json:"available"`
 }
 
+// dependencyDomain binds a dependency signature to its internal operation.
+func dependencyDomain(path string) string { return "dependency-http:" + path }
+
 func DependencySignature(key []byte, path string, body []byte) string {
-	return auth.MAC(key, "dependency-http:"+path, body)
+	return auth.MAC(key, dependencyDomain(path), body)
 }
 
 func (s *Server) dependencyRequest(w http.ResponseWriter, r *http.Request) {
@@ -43,20 +45,16 @@ func (s *Server) dependencyRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var message DependencyMessage
-	if json.Unmarshal(data, &message) != nil || !ValidRepo(message.Repository) || message.Expires < time.Now().Unix() || message.Expires > time.Now().Add(time.Hour).Unix() || len(message.Descriptors) == 0 || len(message.Descriptors) > MaxDependencies {
+	if json.Unmarshal(data, &message) != nil || !ValidRepo(message.Repository) || !validExpiry(message.Expires) || len(message.Descriptors) == 0 || len(message.Descriptors) > MaxDependencies {
 		fail(w, 400, "MANIFEST_INVALID", "invalid dependency request")
 		return
 	}
-	if s.Keys == nil {
-		fail(w, 403, "DENIED", "dependency authentication required")
-		return
-	}
-	key, err := s.Keys.Key(r.Context(), Namespace(message.Repository), "push")
+	key, err := s.signingKey(r.Context(), message.Repository)
 	if err != nil {
 		fail(w, 503, "UNAVAILABLE", "dependency authentication unavailable")
 		return
 	}
-	if !auth.Verify(key, "dependency-http:"+r.URL.Path, data, r.Header.Get("X-Registryless-Signature")) {
+	if !auth.Verify(key, dependencyDomain(r.URL.Path), data, r.Header.Get("X-Registryless-Signature")) {
 		fail(w, 403, "DENIED", "invalid dependency signature")
 		return
 	}

@@ -2,9 +2,9 @@
 package registry
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -90,41 +90,25 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, repo string, 
 	if s.Authless {
 		return true
 	}
-	user, password, ok := r.BasicAuth()
-	if s.Authenticator != nil {
-		if ok {
-			namespace := ""
-			if repo != "" {
-				namespace = Namespace(repo)
-			}
-			allowed, err := s.Authenticator.Check(r.Context(), user, password, namespace, write)
-			if err != nil {
-				s.Log.Warn("registry authentication unavailable", "error", err)
-				fail(w, 503, "UNAVAILABLE", "authentication unavailable")
-				return false
-			}
-			if allowed {
-				return true
-			}
+	// Without an Authenticator every credential is refused: the internal
+	// signing keys in s.Keys are never accepted as Docker passwords.
+	if user, password, ok := r.BasicAuth(); ok && s.Authenticator != nil {
+		namespace := ""
+		if repo != "" {
+			namespace = Namespace(repo)
 		}
-		w.Header().Set("WWW-Authenticate", `Basic realm="registryless"`)
-		fail(w, 401, "UNAUTHORIZED", "registry credential or namespace access denied")
-		return false
-	}
-	if ok && (repo == "" || user == Namespace(repo)) {
-		roles := []string{"push"}
-		if !write {
-			roles = append(roles, "pull")
+		allowed, err := s.Authenticator.Check(r.Context(), user, password, namespace, write)
+		if err != nil {
+			s.Log.Warn("registry authentication unavailable", "error", err)
+			fail(w, 503, "UNAVAILABLE", "authentication unavailable")
+			return false
 		}
-		for _, role := range roles {
-			key, err := s.Keys.Key(r.Context(), user, role)
-			if err == nil && auth.Equal(key, password) {
-				return true
-			}
+		if allowed {
+			return true
 		}
 	}
 	w.Header().Set("WWW-Authenticate", `Basic realm="registryless"`)
-	fail(w, http.StatusUnauthorized, "UNAUTHORIZED", "namespace credential required")
+	fail(w, 401, "UNAUTHORIZED", "registry credential or namespace access denied")
 	return false
 }
 
@@ -193,8 +177,35 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// Internal requests are signed with the release distribution key of the
+// repository's namespace and expire within an hour.
+
+// signingKey returns the distribution key that signs repo's internal requests.
+func (s *Server) signingKey(ctx context.Context, repo string) ([]byte, error) {
+	if s.Keys == nil {
+		return nil, fmt.Errorf("internal signing keys are not configured")
+	}
+	return s.Keys.Key(ctx, Namespace(repo), "push")
+}
+
+func validExpiry(expiry int64) bool {
+	now := time.Now()
+	return expiry >= now.Unix() && expiry <= now.Add(time.Hour).Unix()
+}
+
+// verifySigned checks a signed internal request; it fails closed when the key
+// is unavailable.
+func (s *Server) verifySigned(ctx context.Context, repo, domain string, payload []byte, signature string) bool {
+	key, err := s.signingKey(ctx, repo)
+	return err == nil && auth.Verify(key, domain, payload, signature)
+}
+
+func ticketPayload(repo string, dgst digest.Digest, expiry int64) []byte {
+	return []byte(repo + "\n" + dgst.String() + "\n" + strconv.FormatInt(expiry, 10))
+}
+
 func Ticket(key []byte, repo string, dgst digest.Digest, expiry int64) string {
-	return auth.MAC(key, "download", []byte(repo+"\n"+dgst.String()+"\n"+strconv.FormatInt(expiry, 10)))
+	return auth.MAC(key, "download", ticketPayload(repo, dgst, expiry))
 }
 
 func (s *Server) internalBlob(w http.ResponseWriter, r *http.Request) {
@@ -205,12 +216,8 @@ func (s *Server) internalBlob(w http.ResponseWriter, r *http.Request) {
 	repo := r.URL.Query().Get("repo")
 	dgst, err := digest.Parse(strings.TrimPrefix(r.URL.Path, "/internal/blobs/"))
 	expiry, parseErr := strconv.ParseInt(r.URL.Query().Get("expires"), 10, 64)
-	if !ValidRepo(repo) || err != nil || parseErr != nil || expiry < time.Now().Unix() || expiry > time.Now().Add(time.Hour).Unix() {
-		w.WriteHeader(403)
-		return
-	}
-	key, err := s.Keys.Key(r.Context(), Namespace(repo), "push")
-	if err != nil || !auth.Verify(key, "download", []byte(repo+"\n"+dgst.String()+"\n"+strconv.FormatInt(expiry, 10)), r.URL.Query().Get("signature")) {
+	if !ValidRepo(repo) || err != nil || parseErr != nil || !validExpiry(expiry) ||
+		!s.verifySigned(r.Context(), repo, "download", ticketPayload(repo, dgst, expiry), r.URL.Query().Get("signature")) {
 		w.WriteHeader(403)
 		return
 	}
@@ -270,7 +277,7 @@ func uploadOwner(repo, id string, key []byte) (string, string, error) {
 }
 
 func (s *Server) upload(w http.ResponseWriter, r *http.Request, repo, id string) {
-	key, err := s.Keys.Key(r.Context(), Namespace(repo), "push")
+	key, err := s.signingKey(r.Context(), repo)
 	if err != nil {
 		fail(w, 503, "UNAVAILABLE", "credential unavailable")
 		return
@@ -426,7 +433,12 @@ func (s *Server) proxyUpload(w http.ResponseWriter, r *http.Request, owner strin
 }
 
 func (s *Server) manifest(w http.ResponseWriter, r *http.Request, repo, ref string) {
-	if _, err := reference.WithTag(mustRepo(repo), ref); err != nil {
+	named, err := reference.WithName(repo)
+	if err != nil {
+		fail(w, 400, "NAME_INVALID", "invalid repository name")
+		return
+	}
+	if _, err := reference.WithTag(named, ref); err != nil {
 		if d, e := digest.Parse(ref); e != nil || d.Algorithm() != digest.SHA256 {
 			fail(w, 400, "TAG_INVALID", "invalid tag or digest")
 			return
@@ -481,7 +493,7 @@ func (s *Server) manifest(w http.ResponseWriter, r *http.Request, repo, ref stri
 		s.readError(w, err)
 		return
 	}
-	if err := s.Store.Put(ctx, repo, id, desc, strings.NewReader(string(data))); err != nil {
+	if err := s.Store.Put(ctx, repo, id, desc, bytes.NewReader(data)); err != nil {
 		s.readError(w, err)
 		return
 	}
@@ -574,10 +586,12 @@ func (s *Server) awaitChildren(ctx context.Context, repo string, data []byte) er
 	return nil
 }
 
-func mustRepo(repo string) reference.Named { r, _ := reference.WithName(repo); return r }
+func readinessPayload(repo, ref, dgst string, expiry int64) []byte {
+	return []byte(fmt.Sprintf("%s\n%s\n%s\n%d", repo, ref, dgst, expiry))
+}
 
 func ReadinessSignature(key []byte, repo, ref, dgst string, expiry int64) string {
-	return auth.MAC(key, "readiness", []byte(fmt.Sprintf("%s\n%s\n%s\n%d", repo, ref, dgst, expiry)))
+	return auth.MAC(key, "readiness", readinessPayload(repo, ref, dgst, expiry))
 }
 
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
@@ -589,13 +603,8 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	repo, ref := q.Get("repo"), q.Get("ref")
 	dgst, err := digest.Parse(strings.TrimPrefix(r.URL.Path, "/internal/ready/"))
 	expiry, e := strconv.ParseInt(q.Get("expires"), 10, 64)
-	if err != nil || e != nil || !ValidRepo(repo) || expiry < time.Now().Unix() || expiry > time.Now().Add(time.Hour).Unix() {
-		w.WriteHeader(403)
-		return
-	}
-	key, err := s.Keys.Key(r.Context(), Namespace(repo), "push")
-	want := ReadinessSignature(key, repo, ref, dgst.String(), expiry)
-	if err != nil || len(want) != len(q.Get("signature")) || subtle.ConstantTimeCompare([]byte(want), []byte(q.Get("signature"))) != 1 {
+	if err != nil || e != nil || !ValidRepo(repo) || !validExpiry(expiry) ||
+		!s.verifySigned(r.Context(), repo, "readiness", readinessPayload(repo, ref, dgst.String(), expiry), q.Get("signature")) {
 		w.WriteHeader(403)
 		return
 	}

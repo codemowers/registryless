@@ -1,9 +1,26 @@
 package registry
 
 import (
+	"context"
 	"net/http/httptest"
 	"testing"
 )
+
+type signingKeys struct{}
+
+func (signingKeys) Key(context.Context, string, string) ([]byte, error) {
+	return []byte("internal-distribution-key-0123456789"), nil
+}
+
+func TestSigningKeyIsNotADockerPassword(t *testing.T) {
+	s := &Server{Keys: signingKeys{}}
+	r := httptest.NewRequest("GET", "/v2/demo/app/manifests/latest", nil)
+	r.SetBasicAuth("demo", "internal-distribution-key-0123456789")
+	rw := httptest.NewRecorder()
+	if s.authorize(rw, r, "demo/app", false) || rw.Code != 401 {
+		t.Fatalf("internal signing key accepted as a password: status %d", rw.Code)
+	}
+}
 
 func TestAuthlessPublicAPIStillProtectsInternalTransfers(t *testing.T) {
 	s := &Server{Authless: true}
