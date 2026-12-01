@@ -161,8 +161,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	apiClient, err := rest.HTTPClientFor(cfg)
+	if err != nil {
+		return err
+	}
 	// ServiceAccount tokens must be issued for the registry hostname.
-	credentials.Tokens, credentials.Audience = authn, hostname
+	credentials.Tokens = authn
+	credentials.ServiceAccounts = &identity.ServiceAccountVerifier{Audience: hostname, Discover: identity.KubernetesIssuer(apiClient, cfg.Host)}
 	unpack, err := strconv.ParseBool(env("UNPACK_IMAGES", "true"))
 	if err != nil {
 		return err

@@ -19,26 +19,28 @@ import (
 )
 
 type Authorizer struct {
-	// Tokens and Audience accept Kubernetes ServiceAccount tokens as Docker
-	// passwords; nil Tokens disables them.
-	Tokens        authnclient.AuthenticationV1Interface
-	Audience      string
-	Vault         *Vault
-	Core          corev1.CoreV1Interface
-	Authorization authzclient.AuthorizationV1Interface
-	Legacy        auth.Keys
-	work          chan struct{}
-	mu            sync.Mutex
-	verified      map[[32]byte]time.Time
-	tokens        map[[32]byte]reviewedToken
+	// Tokens and ServiceAccounts accept Kubernetes ServiceAccount tokens as
+	// Docker passwords; either nil disables them. Tokens are verified locally
+	// before any TokenReview is requested.
+	Tokens          authnclient.AuthenticationV1Interface
+	ServiceAccounts *ServiceAccountVerifier
+	Vault           *Vault
+	Core            corev1.CoreV1Interface
+	Authorization   authzclient.AuthorizationV1Interface
+	Legacy          auth.Keys
+	work            chan struct{}
+	reviews         chan struct{}
+	mu              sync.Mutex
+	verified        map[[32]byte]time.Time
+	tokens          map[[32]byte]reviewedToken
 }
 
 func NewAuthorizer(v *Vault, c corev1.CoreV1Interface, a authzclient.AuthorizationV1Interface, legacy auth.Keys) *Authorizer {
-	return &Authorizer{Vault: v, Core: c, Authorization: a, Legacy: legacy, work: make(chan struct{}, 2), verified: map[[32]byte]time.Time{}, tokens: map[[32]byte]reviewedToken{}}
+	return &Authorizer{Vault: v, Core: c, Authorization: a, Legacy: legacy, work: make(chan struct{}, 2), reviews: make(chan struct{}, 4), verified: map[[32]byte]time.Time{}, tokens: map[[32]byte]reviewedToken{}}
 }
 
 func (a *Authorizer) Check(ctx context.Context, user, password, namespace string, write bool) (bool, error) {
-	if a.Tokens != nil && looksLikeJWT(password) {
+	if a.Tokens != nil && a.ServiceAccounts != nil && looksLikeJWT(password) {
 		return a.checkToken(ctx, password, namespace, write)
 	}
 	if !strings.HasPrefix(user, "u-") {
@@ -98,14 +100,27 @@ func looksLikeJWT(password string) bool {
 }
 
 // checkToken authenticates a ServiceAccount token bound to the registry
-// audience, then authorizes it like any other Kubernetes user.
+// audience, then authorizes it like any other Kubernetes user. Only tokens with
+// a valid local signature reach TokenReview, which confirms they are not
+// revoked and supplies groups and extras.
 func (a *Authorizer) checkToken(ctx context.Context, token, namespace string, write bool) (bool, error) {
 	cacheKey := sha256.Sum256([]byte("token\x00" + token))
 	a.mu.Lock()
 	user, cached := a.tokens[cacheKey]
 	a.mu.Unlock()
 	if !cached || time.Now().After(user.expires) {
-		review, err := a.Tokens.TokenReviews().Create(ctx, &authnv1.TokenReview{Spec: authnv1.TokenReviewSpec{Token: token, Audiences: []string{a.Audience}}}, metav1.CreateOptions{})
+		if err := a.ServiceAccounts.Verify(ctx, token); err == errInvalidToken {
+			return false, nil
+		} else if err != nil {
+			return false, err
+		}
+		select {
+		case a.reviews <- struct{}{}:
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+		review, err := a.Tokens.TokenReviews().Create(ctx, &authnv1.TokenReview{Spec: authnv1.TokenReviewSpec{Token: token, Audiences: []string{a.ServiceAccounts.Audience}}}, metav1.CreateOptions{})
+		<-a.reviews
 		if err != nil {
 			return false, fmt.Errorf("token review: %w", err)
 		}

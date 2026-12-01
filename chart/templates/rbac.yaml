@@ -25,6 +25,8 @@ rules:
   - apiGroups: [authentication.k8s.io]
     resources: [tokenreviews]
     verbs: [create]
+  - nonResourceURLs: [/.well-known/openid-configuration, /openid/v1/jwks]
+    verbs: [get]
   {{- end }}
   {{- if .Values.push.sync }}
   - apiGroups: [""]

@@ -67,11 +67,13 @@ from the login used to reset the credential until its next reset or expiry.
 ## Kubernetes ServiceAccount tokens
 
 A ServiceAccount token issued for the registry hostname as its audience works as
-a Docker password with any username. Registryless validates it with a TokenReview
-and then applies the same namespace RBAC as personal credentials, with the
-ServiceAccount's groups and Pod-bound extras. Build robots therefore push only to
-namespaces where their ServiceAccount may create Deployments, without shared
-push Secrets:
+a Docker password with any username. Registryless first verifies its signature,
+issuer, audience and expiry locally, using keys from the API server's
+`/openid/v1/jwks`, so forged tokens never reach the Kubernetes API. Valid tokens
+are then checked for revocation with a TokenReview, and the same namespace RBAC
+as personal credentials applies, with the ServiceAccount's groups and Pod-bound
+extras. Build robots therefore push only to namespaces where their
+ServiceAccount may create Deployments, without shared push Secrets:
 
 ```sh
 kubectl -n myproject create token builder --audience registry.example.com --duration 1h

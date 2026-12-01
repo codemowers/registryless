@@ -18,8 +18,11 @@ in ../kube; ordinary Pods in that namespace remain restricted.
   Kubernetes SubjectAccessReviews authorize namespace reads/writes. Existing
   namespace robot credentials remain enabled by default for Kaniko.
 - ServiceAccount tokens with the registry hostname as audience are Docker
-  passwords. TokenReview authenticates them; the same namespace
-  SubjectAccessReviews authorize them, with groups and Pod-bound extras.
+  passwords. Signature, issuer, audience and expiry are verified locally with
+  the API server's ServiceAccount issuer keys before any TokenReview; forged
+  tokens cause no API requests. TokenReview (bounded concurrency) then checks
+  revocation; the same namespace SubjectAccessReviews authorize them, with
+  groups and Pod-bound extras.
 - Personal credential generation offers 1h, 24h, 72h, 1w, 2w, 1mo, 3mo and
   6mo lifetimes. Months use calendar dates. Each generation rotates the hash.
 - auth.mode=none disables public push/pull authentication and namespace RBAC;
