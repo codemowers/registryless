@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -59,11 +60,130 @@ func byteQuantity(key, fallback string) (int64, error) {
 	return value, nil
 }
 
+// config holds the validated environment settings.
+type config struct {
+	host, hostname   string // REGISTRY_HOST, and it without any port
+	namespace        string
+	httpPort         int
+	udpPort, ttl     int
+	rate, maxBlob    int64
+	authless         bool
+	legacyAuth       bool
+	unpack, pushSync bool
+	syncTimeout      time.Duration
+	oidc             *oidcConfig // nil when OIDC is disabled
+}
+
+type oidcConfig struct {
+	issuer, clientID, secret      string
+	usernameClaim, usernamePrefix string
+	groupsPrefix                  string
+	passwordTTL                   time.Duration
+}
+
+func loadConfig() (*config, error) {
+	c := &config{namespace: env("REGISTRY_NAMESPACE", "registry")}
+	port := func(key string, fallback, limit int64) (int, error) {
+		v, err := integer(key, fallback)
+		if err != nil || v > limit {
+			return 0, fmt.Errorf("invalid %s", key)
+		}
+		return int(v), nil
+	}
+	boolean := func(key, fallback string) (bool, error) {
+		v, err := strconv.ParseBool(env(key, fallback))
+		if err != nil {
+			return false, fmt.Errorf("%s must be true or false", key)
+		}
+		return v, nil
+	}
+	var err error
+	if c.httpPort, err = port("HTTP_PORT", 5282, 65535); err != nil {
+		return nil, err
+	}
+	if c.udpPort, err = port("MULTICAST_PORT", 5283, 65535); err != nil {
+		return nil, err
+	}
+	if c.ttl, err = port("MULTICAST_TTL", 1, 255); err != nil {
+		return nil, err
+	}
+	if c.rate, err = byteQuantity("MULTICAST_BYTES_PER_SECOND", "10Mi"); err != nil {
+		return nil, err
+	}
+	if c.maxBlob, err = integer("MAX_BLOB_BYTES", 2<<30); err != nil || c.maxBlob > 16<<30 {
+		return nil, fmt.Errorf("MAX_BLOB_BYTES must be between 1 and 17179869184")
+	}
+	if c.host, c.hostname, err = registryHost(env("REGISTRY_HOST", "")); err != nil {
+		return nil, err
+	}
+	switch env("AUTH_MODE", "rbac") {
+	case "rbac":
+	case "none":
+		c.authless = true
+	default:
+		return nil, fmt.Errorf("AUTH_MODE must be rbac or none")
+	}
+	if c.legacyAuth, err = boolean("LEGACY_NAMESPACE_AUTH", "true"); err != nil {
+		return nil, err
+	}
+	if c.unpack, err = boolean("UNPACK_IMAGES", "true"); err != nil {
+		return nil, err
+	}
+	if c.pushSync, err = boolean("PUSH_SYNC", "true"); err != nil {
+		return nil, err
+	}
+	if c.syncTimeout, err = time.ParseDuration(env("PUSH_SYNC_TIMEOUT", "5m")); err != nil || c.syncTimeout <= 0 || c.syncTimeout > 30*time.Minute {
+		return nil, fmt.Errorf("PUSH_SYNC_TIMEOUT must be positive and at most 30m")
+	}
+	oidcEnabled, err := boolean("OIDC_ENABLED", "false")
+	if err != nil || !oidcEnabled {
+		return c, err
+	}
+	if c.authless {
+		return nil, fmt.Errorf("OIDC_ENABLED must be false when AUTH_MODE is none")
+	}
+	o := &oidcConfig{issuer: env("OIDC_ISSUER", ""), clientID: env("OIDC_CLIENT_ID", ""), secret: env("OIDC_CLIENT_SECRET", ""), usernameClaim: env("OIDC_USERNAME_CLAIM", "sub"), groupsPrefix: env("OIDC_GROUPS_PREFIX", "")}
+	if o.issuer == "" || o.clientID == "" || o.secret == "" {
+		return nil, fmt.Errorf("OIDC issuer, client ID and secret are required")
+	}
+	if o.passwordTTL, err = time.ParseDuration(env("DOCKER_PASSWORD_TTL", "24h")); err != nil || o.passwordTTL <= 0 {
+		return nil, fmt.Errorf("DOCKER_PASSWORD_TTL must be positive")
+	}
+	prefix := ""
+	if o.usernameClaim == "sub" {
+		prefix = o.issuer + "#"
+	}
+	o.usernamePrefix = env("OIDC_USERNAME_PREFIX", prefix)
+	c.oidc = o
+	return c, nil
+}
+
+// registryHost validates REGISTRY_HOST and returns it with and without a port.
+func registryHost(host string) (string, string, error) {
+	if host == "" {
+		return "", "", fmt.Errorf("REGISTRY_HOST is required (hostname[:port], without scheme)")
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		if h == "" {
+			return "", "", fmt.Errorf("invalid REGISTRY_HOST")
+		}
+		return host, h, nil
+	}
+	if net.ParseIP(host) == nil && strings.ContainsAny(host, "/ \n") {
+		return "", "", fmt.Errorf("invalid REGISTRY_HOST")
+	}
+	return host, host, nil
+}
+
 func run() error {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 	if err := requireTrustRoots(x509.SystemCertPool()); err != nil {
+		return err
+	}
+	c, err := loadConfig()
+	if err != nil {
 		return err
 	}
 	iface, ip, err := network.Discover(env("MULTICAST_INTERFACE", ""), env("ADVERTISE_IP", ""))
@@ -72,43 +192,6 @@ func run() error {
 	}
 	platform := network.Platform(platforms.DefaultSpec())
 	group := network.Group(platform)
-	httpPort, err := integer("HTTP_PORT", 5282)
-	if err != nil || httpPort > 65535 {
-		return fmt.Errorf("invalid HTTP_PORT")
-	}
-	udpPort, err := integer("MULTICAST_PORT", 5283)
-	if err != nil || udpPort > 65535 {
-		return fmt.Errorf("invalid MULTICAST_PORT")
-	}
-	ttl, err := integer("MULTICAST_TTL", 1)
-	if err != nil || ttl > 255 {
-		return fmt.Errorf("invalid MULTICAST_TTL")
-	}
-	rate, err := byteQuantity("MULTICAST_BYTES_PER_SECOND", "10Mi")
-	if err != nil {
-		return err
-	}
-	maxBlob, err := integer("MAX_BLOB_BYTES", 2<<30)
-	if err != nil || maxBlob > 16<<30 {
-		return fmt.Errorf("MAX_BLOB_BYTES must be between 1 and 17179869184")
-	}
-	host := env("REGISTRY_HOST", "")
-	if host == "" {
-		return fmt.Errorf("REGISTRY_HOST is required (hostname[:port], without scheme)")
-	}
-	hostname := host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		if h == "" {
-			return fmt.Errorf("invalid REGISTRY_HOST")
-		}
-		hostname = h
-	} else if net.ParseIP(host) == nil {
-		for _, r := range host {
-			if r == '/' || r == ' ' || r == '\n' {
-				return fmt.Errorf("invalid REGISTRY_HOST")
-			}
-		}
-	}
 	client, err := containerd.New(env("CONTAINERD_ADDRESS", "/run/containerd/containerd.sock"), containerd.WithDefaultNamespace(env("CONTAINERD_NAMESPACE", "k8s.io")))
 	if err != nil {
 		return err
@@ -134,22 +217,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	namespace := env("REGISTRY_NAMESPACE", "registry")
-	authMode := env("AUTH_MODE", "rbac")
-	if authMode != "rbac" && authMode != "none" {
-		return fmt.Errorf("AUTH_MODE must be rbac or none")
-	}
-	vault := &identity.Vault{Client: kube, Namespace: namespace, Name: env("AUTH_SECRET_NAME", "registryless-auth")}
+	vault := &identity.Vault{Client: kube, Namespace: c.namespace, Name: env("AUTH_SECRET_NAME", "registryless-auth")}
 	if err := vault.Initialize(ctx); err != nil {
 		return fmt.Errorf("initialize named credential Secret: %w", err)
 	}
 	var keys auth.Keys = vault
-	legacyEnabled, err := strconv.ParseBool(env("LEGACY_NAMESPACE_AUTH", "true"))
-	if err != nil {
-		return err
-	}
 	var legacy auth.Keys
-	if legacyEnabled {
+	if c.legacyAuth {
 		legacy = &auth.Secrets{Client: kube}
 	}
 	authz, err := authzclient.NewForConfig(cfg)
@@ -167,71 +241,35 @@ func run() error {
 	}
 	// ServiceAccount tokens must be issued for the registry hostname.
 	credentials.Tokens = authn
-	credentials.ServiceAccounts = &identity.ServiceAccountVerifier{Audience: hostname, Discover: identity.KubernetesIssuer(apiClient, cfg.Host)}
-	unpack, err := strconv.ParseBool(env("UNPACK_IMAGES", "true"))
-	if err != nil {
-		return err
-	}
-	s := &store.Store{Client: client, Host: host, Platform: platform, Snapshotter: env("SNAPSHOTTER", ""), Unpack: unpack, TTL: time.Hour}
+	credentials.ServiceAccounts = &identity.ServiceAccountVerifier{Audience: c.hostname, Discover: identity.KubernetesIssuer(apiClient, cfg.Host)}
+	s := &store.Store{Client: client, Host: c.host, Platform: platform, Snapshotter: env("SNAPSHOTTER", ""), Unpack: c.unpack, TTL: time.Hour}
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(prometheus.NewGoCollector(), prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}))
 	m := metrics.New(reg)
-	address := net.JoinHostPort(ip.String(), strconv.FormatInt(httpPort, 10))
-	agent := &multicast.Agent{Store: s, Keys: keys, Metrics: m, Log: log, Address: address, MaxBlob: maxBlob, BytesPerSecond: rate, ReorderWindow: 2 * time.Second, Timeout: 10 * time.Minute}
-	if err := agent.Open(ctx, iface, group, int(udpPort), int(ttl)); err != nil {
+	address := net.JoinHostPort(ip.String(), strconv.Itoa(c.httpPort))
+	agent := &multicast.Agent{Store: s, Keys: keys, Metrics: m, Log: log, Address: address, MaxBlob: c.maxBlob, BytesPerSecond: c.rate, ReorderWindow: 2 * time.Second, Timeout: 10 * time.Minute}
+	if err := agent.Open(ctx, iface, group, c.udpPort, c.ttl); err != nil {
 		return err
 	}
 	proxy := &http.Client{Timeout: 10 * time.Minute, Transport: &http.Transport{Proxy: nil, MaxConnsPerHost: 16, ResponseHeaderTimeout: 10 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	pushSync, err := strconv.ParseBool(env("PUSH_SYNC", "false"))
-	if err != nil {
-		return err
-	}
-	syncTimeout, err := time.ParseDuration(env("PUSH_SYNC_TIMEOUT", "5m"))
-	if err != nil || syncTimeout <= 0 || syncTimeout > 30*time.Minute {
-		return fmt.Errorf("PUSH_SYNC_TIMEOUT must be positive and at most 30m")
-	}
-	barrier := &distribution.Barrier{Core: kube, Keys: keys, Namespace: namespace, Selector: env("AGENT_SELECTOR", "app.kubernetes.io/name=registryless"), Platform: platform, Port: int(httpPort), Timeout: syncTimeout}
-	handler := &registry.Server{Store: s, Keys: keys, Publisher: agent, Authenticator: credentials, Barrier: barrier, PushSync: pushSync, Address: address, MaxBlob: maxBlob, Log: log, Proxy: proxy, Slots: make(chan struct{}, 128)}
-	handler.Dependencies = barrier
-	handler.Authless = authMode == "none"
+	barrier := &distribution.Barrier{Core: kube, Keys: keys, Namespace: c.namespace, Selector: env("AGENT_SELECTOR", "app.kubernetes.io/name=registryless"), Platform: platform, Port: c.httpPort, Timeout: c.syncTimeout}
+	handler := &registry.Server{Store: s, Keys: keys, Publisher: agent, Authenticator: credentials, Barrier: barrier, Dependencies: barrier, PushSync: c.pushSync, Authless: c.authless, Address: address, MaxBlob: c.maxBlob, Log: log, Proxy: proxy, Slots: make(chan struct{}, 128)}
 	routes := http.NewServeMux()
 	routes.Handle("/v2/", handler)
 	routes.Handle("/v2", handler)
 	routes.Handle("/internal/", handler)
-	oidcEnabled, err := strconv.ParseBool(env("OIDC_ENABLED", "false"))
-	if err != nil {
-		return err
-	}
-	if oidcEnabled {
-		if authMode == "none" {
-			return fmt.Errorf("OIDC_ENABLED must be false when AUTH_MODE is none")
-		}
-		issuer := env("OIDC_ISSUER", "")
-		id := env("OIDC_CLIENT_ID", "")
-		secret := env("OIDC_CLIENT_SECRET", "")
-		if issuer == "" || id == "" || secret == "" {
-			return fmt.Errorf("OIDC issuer, client ID and secret are required")
-		}
-		ttl, err := time.ParseDuration(env("DOCKER_PASSWORD_TTL", "24h"))
-		if err != nil || ttl <= 0 {
-			return fmt.Errorf("DOCKER_PASSWORD_TTL must be positive")
-		}
-		claim := env("OIDC_USERNAME_CLAIM", "sub")
-		prefix := ""
-		if claim == "sub" {
-			prefix = issuer + "#"
-		}
+	if o := c.oidc; o != nil {
 		discoveryCtx, discoveryCancel := context.WithTimeout(ctx, 20*time.Second)
-		web, err := identity.NewWeb(discoveryCtx, vault, "https://"+host, issuer, id, secret, claim, env("OIDC_USERNAME_PREFIX", prefix), env("OIDC_GROUPS_PREFIX", ""), ttl)
+		web, err := identity.NewWeb(discoveryCtx, vault, "https://"+c.host, o.issuer, o.clientID, o.secret, o.usernameClaim, o.usernamePrefix, o.groupsPrefix, o.passwordTTL)
 		discoveryCancel()
 		if err != nil {
 			return err
 		}
 		routes.Handle("/", web)
 	} else {
-		routes.Handle("/", registry.Home(host, authMode == "none"))
+		routes.Handle("/", registry.Home(c.host, c.authless))
 	}
-	server := &http.Server{Addr: net.JoinHostPort("", strconv.FormatInt(httpPort, 10)), Handler: routes, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 10 * time.Minute, WriteTimeout: 10*time.Minute + syncTimeout, IdleTimeout: time.Minute, MaxHeaderBytes: 32 << 10}
+	server := &http.Server{Addr: net.JoinHostPort("", strconv.Itoa(c.httpPort)), Handler: routes, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 10 * time.Minute, WriteTimeout: 10*time.Minute + c.syncTimeout, IdleTimeout: time.Minute, MaxHeaderBytes: 32 << 10}
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -249,7 +287,7 @@ func run() error {
 	go func() { errs <- agent.Run() }()
 	go func() { errs <- server.ListenAndServe() }()
 	go func() { errs <- admin.ListenAndServe() }()
-	log.Info("registryless started", "interface", iface.Name, "address", address, "platform", platform, "multicast_group", group.String(), "multicast_port", udpPort)
+	log.Info("registryless started", "interface", iface.Name, "address", address, "platform", platform, "multicast_group", group.String(), "multicast_port", c.udpPort)
 	var result error
 	select {
 	case <-ctx.Done():

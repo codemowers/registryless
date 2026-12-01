@@ -19,7 +19,7 @@ multicast:
 maxBlobBytes: 2147483648
 unpackImages: true
 push:
-  sync: false
+  sync: true
   syncTimeout: 5m
 auth:
   # rbac requires namespace or personal credentials; none permits public push/pull.

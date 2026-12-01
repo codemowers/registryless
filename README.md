@@ -127,10 +127,11 @@ in this mode. The named local Secret remains necessary for internal keys.
 
 ## Synchronous pushes
 
-Set `push.sync=true` to delay the final manifest's successful response until all
-discovered agents on the publisher's full platform report the image registered
-and, when enabled, unpacked. `push.syncTimeout` defaults to `5m`; discovery or
-timeout failures return HTTP 503. Leave it false for asynchronous redistribution.
+By default (`push.sync=true`) the final manifest's successful response waits
+until all discovered agents on the publisher's full platform report the image
+registered and, when enabled, unpacked. `push.syncTimeout` defaults to `5m`;
+discovery or timeout failures return HTTP 503. Set `push.sync=false` for
+asynchronous redistribution.
 
 Targets are a snapshot of current agents, excluding terminating and completed
 Pods. This does not cover future nodes or prevent subsequent garbage collection.
@@ -188,7 +189,7 @@ The containerd socket grants control over the host runtime.
 | `REGISTRY_NAMESPACE` | `registry` | Auth Secret and agent discovery namespace; Helm supplies its release namespace |
 | `AUTH_SECRET_NAME` | `registryless-auth` | Precreated named Secret for hashes and internal keys |
 | `AUTH_MODE` | `rbac` | `rbac` requires credentials; `none` allows anonymous push/pull |
-| `PUSH_SYNC` | `false` | Wait for matching-platform agents before confirming the final manifest |
+| `PUSH_SYNC` | `true` | Wait for matching-platform agents before confirming the final manifest |
 | `PUSH_SYNC_TIMEOUT` | `5m` | Sync deadline, at most `30m` |
 | `LEGACY_NAMESPACE_AUTH` | `true` | Accept existing namespace robot credentials |
 | `OIDC_ENABLED` | `false` | Serve browser sign-in and credential reset |

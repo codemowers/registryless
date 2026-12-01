@@ -60,3 +60,33 @@ func TestRequireTrustRoots(t *testing.T) {
 		t.Fatal("load error accepted")
 	}
 }
+
+func TestLoadConfig(t *testing.T) {
+	t.Setenv("REGISTRY_HOST", "registry.example.com:8443")
+	c, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.host != "registry.example.com:8443" || c.hostname != "registry.example.com" || !c.pushSync || c.authless || c.oidc != nil || c.httpPort != 5282 || c.ttl != 1 {
+		t.Fatalf("unexpected defaults: %+v", c)
+	}
+	for name, env := range map[string]map[string]string{
+		"missing host":      {"REGISTRY_HOST": ""},
+		"host with path":    {"REGISTRY_HOST": "registry.example.com/v2"},
+		"port range":        {"HTTP_PORT": "70000"},
+		"ttl range":         {"MULTICAST_TTL": "256"},
+		"auth mode":         {"AUTH_MODE": "open"},
+		"push sync":         {"PUSH_SYNC": "maybe"},
+		"oidc without auth": {"AUTH_MODE": "none", "OIDC_ENABLED": "true"},
+		"oidc incomplete":   {"OIDC_ENABLED": "true", "OIDC_ISSUER": "https://issuer.example.com"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			if _, err := loadConfig(); err == nil {
+				t.Fatal("invalid configuration accepted")
+			}
+		})
+	}
+}

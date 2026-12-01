@@ -47,8 +47,8 @@ in ../kube; ordinary Pods in that namespace remain restricted.
   Manifest links use containerd GC labels. Completed images are registered and
   unpacked, without pinning. containerd and kubelet own garbage collection.
 - UDP loss/reordering is repaired with authenticated HTTP range downloads from
-  the publisher. Optional push.sync waits for current matching-platform agents
-  before acknowledging the final manifest. No nodestatd catalogue integration
+  the publisher. push.sync (default on) waits for current matching-platform
+  agents before acknowledging the final manifest. No nodestatd catalogue integration
   or discovery of historical images on late join yet. No image pins.
 - Limit concurrent transfers, blob sizes, upload lifetimes, HTTP work, and queue
   depth. Keep secrets out of logs. Fail closed on credential lookup failures.
