@@ -49,7 +49,7 @@ type discardPublisher struct{}
 
 func (discardPublisher) Publish(string, string, ocispec.Descriptor) error { return nil }
 
-func testStore(t *testing.T) *store.Store {
+func testStore(t testing.TB) *store.Store {
 	t.Helper()
 	addr := os.Getenv("REGISTRYLESS_TEST_CONTAINERD")
 	if addr == "" {

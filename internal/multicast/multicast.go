@@ -1,6 +1,7 @@
 package multicast
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -378,6 +379,8 @@ func (a *Agent) receive(id ID, t *transfer, key []byte) {
 			}
 		}
 	}()
+	// Batch MTU-sized datagrams into containerd RPC writes.
+	buffered := bufio.NewWriterSize(cw, 256<<10)
 	// A bitmap measures unique datagrams independently of the bounded reorder
 	// buffer. Thus packets discarded locally are not misreported as network loss.
 	count := (desc.Size + ChunkSize - 1) / ChunkSize
@@ -426,8 +429,9 @@ loop:
 			}
 			for data := p.data; data != nil; data = pending[uint64(offset)] {
 				delete(pending, uint64(offset))
-				n, err := cw.Write(data)
+				n, err := buffered.Write(data)
 				if err != nil || n != len(data) {
+					a.Log.Warn("write received blob", "repository", t.a.Repository, "offset", offset, "error", err)
 					return
 				}
 				offset += int64(n)
@@ -439,11 +443,16 @@ loop:
 	outcome = "complete"
 	if offset < desc.Size {
 		outcome = "failed"
-		if err := a.repair(ctx, t.a, key, cw, offset); err != nil {
+		if err := a.repair(ctx, t.a, key, buffered, offset); err != nil {
 			a.Log.Warn("HTTP repair failed", "repository", t.a.Repository, "error", err)
 			return
 		}
 		outcome = "repaired"
+	}
+	if err := buffered.Flush(); err != nil {
+		outcome = "failed"
+		a.Log.Warn("flush received blob", "error", err)
+		return
 	}
 	if err := cw.Commit(ctx, desc.Size, desc.Digest); err != nil && !errdefs.IsAlreadyExists(err) {
 		outcome = "failed"
